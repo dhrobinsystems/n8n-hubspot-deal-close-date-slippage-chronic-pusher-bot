@@ -38,6 +38,8 @@ Sales forecasting frequently degrades when reps quietly slide deal close dates a
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
