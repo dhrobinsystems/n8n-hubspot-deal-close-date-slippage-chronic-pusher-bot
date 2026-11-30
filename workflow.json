@@ -1,0 +1,572 @@
+{
+  "name": "n8n-hubspot-deal-close-date-slippage-chronic-pusher-bot",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24,
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111001",
+      "name": "Schedule Daily Close Date Audit",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1200,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-dry-run",
+              "name": "dryRun",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "cfg-push-threshold",
+              "name": "chronicPushThreshold",
+              "value": 3,
+              "type": "number"
+            },
+            {
+              "id": "cfg-stalled-days",
+              "name": "stalledDaysThreshold",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "cfg-max-deals",
+              "name": "maxDealsPerRun",
+              "value": 250,
+              "type": "number"
+            },
+            {
+              "id": "cfg-test-prefix",
+              "name": "testRecordPrefix",
+              "value": "zzz_TEST_",
+              "type": "string"
+            },
+            {
+              "id": "cfg-slack-channel",
+              "name": "slackChannelName",
+              "value": "YOUR_SLACK_CHANNEL_NAME",
+              "type": "string"
+            },
+            {
+              "id": "cfg-slack-webhook",
+              "name": "slackWebhookUrl",
+              "value": "https://your-n8n-instance.example/webhook/sales-slippage-alerts",
+              "type": "string"
+            },
+            {
+              "id": "cfg-hubspot-base-url",
+              "name": "hubspotBaseUrl",
+              "value": "https://api.hubapi.com",
+              "type": "string"
+            },
+            {
+              "id": "cfg-closed-stages",
+              "name": "closedStageIds",
+              "value": "={{ ['closedwon', 'closedlost'] }}",
+              "type": "array"
+            },
+            {
+              "id": "cfg-run-id",
+              "name": "runId",
+              "value": "={{ 'slippage_' + new Date().toISOString().replace(/[:.]/g, '-') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-4111-8111-111111111002",
+      "name": "Load & Normalize Runtime Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -960,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.hubspotBaseUrl + '/crm/v3/objects/deals/search' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubSpotApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: [{ filters: [{ propertyName: 'hs_is_closed', operator: 'EQ', value: 'false' }] }], properties: ['dealname', 'amount', 'closedate', 'dealstage', 'pipeline', 'hubspot_owner_id', 'close_date_push_count', 'last_seen_closedate', 'last_slippage_evaluated_at', 'hs_lastmodifieddate', 'notes_last_updated'], limit: Math.min(Math.max(Number($json.maxDealsPerRun) || 100, 1), 100), after: '0' }) }}",
+        "options": {
+          "timeout": 15000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 250
+            }
+          }
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111003",
+      "name": "Search Open HubSpot Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubSpotApi": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "position": [
+        -720,
+        240
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const config = $('Load & Normalize Runtime Config').first().json;\nconst searchResult = $input.first().json;\n\nif (!searchResult || searchResult.error || !Array.isArray(searchResult.results)) {\n  return [{\n    json: {\n      runId: config.runId,\n      fatalFetchError: true,\n      errorMessage: (searchResult && (searchResult.message || searchResult.error)) || 'Malformed or empty HubSpot deal search response',\n      rawPayload: searchResult || {}\n    }\n  }];\n}\n\nconst now = new Date();\nconst nowIso = now.toISOString();\n\nfunction toMonthKey(dateStr) {\n  if (!dateStr) return null;\n  const d = new Date(dateStr);\n  if (Number.isNaN(d.getTime())) return null;\n  const y = d.getUTCFullYear();\n  const m = String(d.getUTCMonth() + 1).padStart(2, '0');\n  return `${y}-${m}`;\n}\n\nfunction toQuarterKey(dateStr) {\n  if (!dateStr) return null;\n  const d = new Date(dateStr);\n  if (Number.isNaN(d.getTime())) return null;\n  const y = d.getUTCFullYear();\n  const q = Math.floor(d.getUTCMonth() / 3) + 1;\n  return `${y}-Q${q}`;\n}\n\nfunction daysBetween(olderIso, newerDate) {\n  if (!olderIso) return null;\n  const d = new Date(olderIso);\n  if (Number.isNaN(d.getTime())) return null;\n  return Math.max(0, Math.floor((newerDate.getTime() - d.getTime()) / (1000 * 60 * 60 * 24)));\n}\n\nconst maxDeals = Number(config.maxDealsPerRun) > 0 ? Number(config.maxDealsPerRun) : 250;\nconst chronicThreshold = Number(config.chronicPushThreshold) > 0 ? Number(config.chronicPushThreshold) : 3;\nconst stalledThreshold = Number(config.stalledDaysThreshold) > 0 ? Number(config.stalledDaysThreshold) : 30;\nconst testPrefix = String(config.testRecordPrefix || 'zzz_TEST_');\nconst closedStages = Array.isArray(config.closedStageIds) ? config.closedStageIds : ['closedwon', 'closedlost'];\n\nconst deals = searchResult.results.slice(0, maxDeals);\nconst outputItems = [];\n\nfor (const deal of deals) {\n  const props = deal.properties || {};\n  const dealId = String(deal.id || '');\n  const dealName = String(props.dealname || 'Untitled Deal');\n  const stageId = String(props.dealstage || '');\n  const isTestRecord = dealName.startsWith(testPrefix);\n  const isClosedStage = closedStages.includes(stageId);\n\n  const currentCloseDateRaw = props.closedate || null;\n  const currentCloseDate = currentCloseDateRaw ? new Date(currentCloseDateRaw) : null;\n  const hasValidCloseDate = Boolean(currentCloseDate && !Number.isNaN(currentCloseDate.getTime()));\n\n  const prevCloseDateRaw = props.last_seen_closedate || null;\n  const prevCloseDate = prevCloseDateRaw ? new Date(prevCloseDateRaw) : null;\n  const hasValidPrevCloseDate = Boolean(prevCloseDate && !Number.isNaN(prevCloseDate.getTime()));\n\n  const rawPushCount = Number(props.close_date_push_count);\n  const existingPushCount = Number.isFinite(rawPushCount) && rawPushCount >= 0 ? Math.floor(rawPushCount) : 0;\n\n  const currentMonth = hasValidCloseDate ? toMonthKey(currentCloseDate.toISOString()) : null;\n  const prevMonth = hasValidPrevCloseDate ? toMonthKey(prevCloseDate.toISOString()) : null;\n  const currentQuarter = hasValidCloseDate ? toQuarterKey(currentCloseDate.toISOString()) : null;\n  const prevQuarter = hasValidPrevCloseDate ? toQuarterKey(prevCloseDate.toISOString()) : null;\n\n  const pushedToFutureMonth = Boolean(\n    hasValidCloseDate &&\n    hasValidPrevCloseDate &&\n    currentMonth &&\n    prevMonth &&\n    currentMonth > prevMonth\n  );\n\n  const pushedToFutureQuarter = Boolean(\n    hasValidCloseDate &&\n    hasValidPrevCloseDate &&\n    currentQuarter &&\n    prevQuarter &&\n    currentQuarter > prevQuarter\n  );\n\n  const isNewPush = pushedToFutureMonth || pushedToFutureQuarter;\n  const updatedPushCount = isNewPush ? existingPushCount + 1 : existingPushCount;\n\n  const daysSinceModified = daysBetween(props.hs_lastmodifieddate, now);\n  const daysSinceCloseDate = hasValidCloseDate\n    ? Math.floor((now.getTime() - currentCloseDate.getTime()) / (1000 * 60 * 60 * 24))\n    : null;\n\n  const isPastDueOpen = Boolean(hasValidCloseDate && currentCloseDate.getTime() < now.getTime());\n  const isStalled = Boolean(\n    (daysSinceModified !== null && daysSinceModified >= stalledThreshold) ||\n    isPastDueOpen\n  );\n  const isChronicPusher = updatedPushCount >= chronicThreshold;\n  const requiresManagerAlert = Boolean(!isTestRecord && !isClosedStage && (isChronicPusher || isStalled));\n\n  const amountNum = Number(props.amount);\n  const amount = Number.isFinite(amountNum) ? amountNum : 0;\n\n  let statusReason = 'healthy_or_unchanged';\n  if (!hasValidCloseDate) {\n    statusReason = 'missing_or_invalid_closedate';\n  } else if (isNewPush && isChronicPusher) {\n    statusReason = 'pushed_future_period_and_chronic';\n  } else if (isNewPush) {\n    statusReason = 'pushed_future_period';\n  } else if (isChronicPusher) {\n    statusReason = 'chronic_push_history';\n  } else if (isPastDueOpen) {\n    statusReason = 'past_due_open_deal';\n  } else if (daysSinceModified !== null && daysSinceModified >= stalledThreshold) {\n    statusReason = 'stalled_no_recent_activity';\n  }\n\n  const needsHubspotUpdate = Boolean(\n    !isTestRecord &&\n    !isClosedStage &&\n    hasValidCloseDate &&\n    (isNewPush || !prevCloseDateRaw || prevCloseDateRaw !== currentCloseDate.toISOString())\n  );\n\n  outputItems.push({\n    json: {\n      runId: config.runId,\n      dryRun: Boolean(config.dryRun),\n      slackChannelName: config.slackChannelName,\n      slackWebhookUrl: config.slackWebhookUrl,\n      hubspotBaseUrl: config.hubspotBaseUrl,\n      dealId,\n      dealName,\n      amount,\n      stageId,\n      pipeline: String(props.pipeline || 'default'),\n      ownerId: String(props.hubspot_owner_id || 'unassigned'),\n      isTestRecord,\n      isClosedStage,\n      hasValidCloseDate,\n      currentCloseDateIso: hasValidCloseDate ? currentCloseDate.toISOString() : null,\n      previousCloseDateIso: hasValidPrevCloseDate ? prevCloseDate.toISOString() : null,\n      previousMonth: prevMonth,\n      currentMonth: currentMonth,\n      previousQuarter: prevQuarter,\n      currentQuarter: currentQuarter,\n      pushedToFutureMonth,\n      pushedToFutureQuarter,\n      isNewPush,\n      existingPushCount,\n      updatedPushCount,\n      daysSinceModified,\n      daysSinceCloseDate,\n      isPastDueOpen,\n      isStalled,\n      isChronicPusher,\n      requiresManagerAlert,\n      needsHubspotUpdate,\n      statusReason,\n      evaluatedAt: nowIso,\n      hubspotPatchBody: {\n        properties: {\n          close_date_push_count: String(updatedPushCount),\n          last_seen_closedate: hasValidCloseDate ? currentCloseDate.toISOString() : '',\n          last_slippage_evaluated_at: nowIso\n        }\n      }\n    }\n  });\n}\n\nreturn outputItems;"
+      },
+      "id": "11111111-1111-4111-8111-111111111004",
+      "name": "Evaluate Close Date Slippage & Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -460,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-needs-update",
+              "leftValue": "={{ $json.needsHubspotUpdate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-not-dry-run",
+              "leftValue": "={{ $json.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-4111-8111-111111111005",
+      "name": "Gate Live HubSpot Property Update",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -200,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.hubspotBaseUrl + '/crm/v3/objects/deals/' + $json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubSpotApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.hubspotPatchBody) }}",
+        "options": {
+          "timeout": 15000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 250
+            }
+          }
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111006",
+      "name": "Patch Deal Slippage Properties",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "hubSpotApi": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "position": [
+        60,
+        40
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const evaluatedByDealId = new Map(\n  $('Evaluate Close Date Slippage & Risk').all().map(item => [String(item.json.dealId), item.json])\n);\nconst patchResponse = $input.first().json;\nconst responseId = patchResponse && patchResponse.id ? String(patchResponse.id) : '';\nconst evalItem = (responseId && evaluatedByDealId.get(responseId)) || $('Evaluate Close Date Slippage & Risk').first().json;\nconst patchFailed = Boolean(patchResponse && (patchResponse.error || patchResponse.status === 'error'));\n\nreturn [{\n  json: {\n    ...evalItem,\n    writeMode: 'LIVE_PATCHED',\n    patchSucceeded: !patchFailed,\n    patchError: patchFailed ? (patchResponse.message || patchResponse.error || 'HubSpot PATCH failed') : null\n  }\n}];"
+      },
+      "id": "11111111-1111-4111-8111-111111111007",
+      "name": "Record Live Patch Outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{\n  json: {\n    ...item,\n    writeMode: item.dryRun ? 'DRY_RUN_SIMULATED' : 'NO_CHANGE_NEEDED',\n    patchSucceeded: true,\n    patchError: null\n  }\n}];"
+      },
+      "id": "11111111-1111-4111-8111-111111111008",
+      "name": "Record Dry-Run or Skipped State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        60,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const allItems = $input.all().map(i => i.json);\nif (allItems.length === 0) {\n  return [{ json: { hasAlerts: false, alertCount: 0, summaryText: 'No deals evaluated in this run.' } }];\n}\n\nconst first = allItems[0];\nconst flaggedDeals = allItems.filter(d => d.requiresManagerAlert);\nconst totalAmountAtRisk = flaggedDeals.reduce((acc, d) => acc + (Number(d.amount) || 0), 0);\nconst newPushCountTotal = allItems.filter(d => d.isNewPush).length;\nconst chronicCountTotal = allItems.filter(d => d.isChronicPusher).length;\nconst stalledCountTotal = allItems.filter(d => d.isStalled).length;\nconst failedPatches = allItems.filter(d => d.writeMode === 'LIVE_PATCHED' && d.patchSucceeded === false);\n\nconst lines = [\n  `*Deal Close Date Slippage & Stalled Deal Report* (\\`${first.runId}\\` | Mode: *${first.dryRun ? 'DRY_RUN' : 'LIVE'}*)`,\n  `• *Evaluated Deals:* ${allItems.length} | *New Month/Quarter Pushes:* ${newPushCountTotal} | *Chronic Pushers:* ${chronicCountTotal} | *Stalled/Past-Due:* ${stalledCountTotal}`,\n  `• *Flagged Deals for Managers:* ${flaggedDeals.length} | *Pipeline Amount Flagged:* $${totalAmountAtRisk.toLocaleString('en-US')}`,\n  ''\n];\n\nfor (const d of flaggedDeals.slice(0, 20)) {\n  lines.push(\n    `• *${d.dealName}* (\\`ID: ${d.dealId}\\`) — Owner: \\`${d.ownerId}\\` | Amount: $${Number(d.amount || 0).toLocaleString('en-US')} | Push Count: *${d.updatedPushCount}* | Close Date: \\`${d.currentCloseDateIso || 'N/A'}\\` | Reason: \\`${d.statusReason}\\``\n  );\n}\n\nif (failedPatches.length > 0) {\n  lines.push('', `⚠️ *HubSpot PATCH Errors:* ${failedPatches.length} deal(s) encountered update errors.`);\n}\n\nreturn [{\n  json: {\n    runId: first.runId,\n    dryRun: first.dryRun,\n    slackChannelName: first.slackChannelName,\n    slackWebhookUrl: first.slackWebhookUrl,\n    hasAlerts: flaggedDeals.length > 0 || failedPatches.length > 0,\n    alertCount: flaggedDeals.length,\n    evaluatedCount: allItems.length,\n    newPushCountTotal,\n    chronicCountTotal,\n    stalledCountTotal,\n    totalAmountAtRisk,\n    failedPatchCount: failedPatches.length,\n    flaggedDeals,\n    summaryText: lines.join('\\n')\n  }\n}];"
+      },
+      "id": "11111111-1111-4111-8111-111111111009",
+      "name": "Build Manager Escalation Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-alerts",
+              "leftValue": "={{ $json.hasAlerts }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-4111-8111-111111111010",
+      "name": "Check Whether Alerts Exist",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.slackWebhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: '#' + $json.slackChannelName, text: $json.summaryText }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111011",
+      "name": "Post Manager Slippage Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [
+        1040,
+        60
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const summary = $('Build Manager Escalation Summary').first().json;\nconst postOutput = $input.first() ? $input.first().json : null;\nconst alertFailed = Boolean(postOutput && postOutput.error);\n\nreturn [{\n  json: {\n    runId: summary.runId,\n    dryRun: summary.dryRun,\n    evaluatedCount: summary.evaluatedCount,\n    alertCount: summary.alertCount,\n    totalAmountAtRisk: summary.totalAmountAtRisk,\n    alertDispatched: Boolean(summary.hasAlerts && !alertFailed),\n    alertError: alertFailed ? (postOutput.message || postOutput.error || 'Webhook delivery failed') : null,\n    completedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "11111111-1111-4111-8111-111111111012",
+      "name": "Finalize Audit & Telemetry Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Trigger & Configuration Gate\n- Runs daily at `08:00` via Schedule Trigger.\n- Uses safe defaults (`dryRun: true`) and configurable thresholds without requiring `$env` access.",
+        "height": 160,
+        "width": 320,
+        "color": 4
+      },
+      "id": "11111111-1111-4111-8111-111111111013",
+      "name": "Sticky: Trigger & Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1220,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. HubSpot Fetch & Slippage Detection\n- Queries open deals (`hs_is_closed = false`) via HubSpot CRM Search API.\n- Compares `closedate` month (`YYYY-MM`) and quarter (`YYYY-QN`) against `last_seen_closedate`.\n- Increments `close_date_push_count` only when pushed to a strictly future month or quarter, while flagging chronic pushers and stalled/past-due deals.",
+        "height": 170,
+        "width": 360,
+        "color": 5
+      },
+      "id": "11111111-1111-4111-8111-111111111014",
+      "name": "Sticky: Slippage Logic",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -740,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Safe Mutation & Manager Escalation\n- Blocks live `PATCH` calls while `dryRun === true` or on `zzz_TEST_` records.\n- Aggregates flagged deals and posts a formatted summary to the configured Slack webhook when alerts exist.",
+        "height": 160,
+        "width": 360,
+        "color": 6
+      },
+      "id": "11111111-1111-4111-8111-111111111015",
+      "name": "Sticky: Safe Writes & Alerts",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -180,
+        -120
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Daily Close Date Audit": {
+      "main": [
+        [
+          {
+            "node": "Load & Normalize Runtime Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Normalize Runtime Config": {
+      "main": [
+        [
+          {
+            "node": "Search Open HubSpot Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Open HubSpot Deals": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Close Date Slippage & Risk",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Evaluate Close Date Slippage & Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Close Date Slippage & Risk": {
+      "main": [
+        [
+          {
+            "node": "Gate Live HubSpot Property Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate Live HubSpot Property Update": {
+      "main": [
+        [
+          {
+            "node": "Patch Deal Slippage Properties",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Dry-Run or Skipped State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Patch Deal Slippage Properties": {
+      "main": [
+        [
+          {
+            "node": "Record Live Patch Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Live Patch Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Live Patch Outcome": {
+      "main": [
+        [
+          {
+            "node": "Build Manager Escalation Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Dry-Run or Skipped State": {
+      "main": [
+        [
+          {
+            "node": "Build Manager Escalation Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Manager Escalation Summary": {
+      "main": [
+        [
+          {
+            "node": "Check Whether Alerts Exist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Whether Alerts Exist": {
+      "main": [
+        [
+          {
+            "node": "Post Manager Slippage Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Audit & Telemetry Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Manager Slippage Alert": {
+      "main": [
+        [
+          {
+            "node": "Finalize Audit & Telemetry Log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Audit & Telemetry Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "timezone": "UTC"
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "hubspot"
+    },
+    {
+      "name": "revops"
+    },
+    {
+      "name": "deal-slippage"
+    }
+  ]
+}
